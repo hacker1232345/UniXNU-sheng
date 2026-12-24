@@ -1,0 +1,125 @@
+workflows:
+  sheng-aks-v1-only:
+    name: sheng 8GB win11 - review kernel
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "26.6"
+      groups:
+        - sheng_stage1_private
+    scripts:
+      - name: Kernel only
+        script: |
+          #!/bin/bash
+          set +x
+          set -euo pipefail
+          umask 077
+          export HOMEBREW_NO_AUTO_UPDATE=1 UNIXNU_IPSW_JOBS=16
+          test "$(uname -m)" = arm64
+          test -n "${SHENG_INPUT_B64:-}"
+          export -n SHENG_INPUT_B64
+          set +x
+          export DEVELOPER_DIR=/Applications/Xcode-26.6.app/Contents/Developer
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 -c 'import sys; assert sys.version_info >= (3, 11)'
+          test "$(df -Pk "$CM_BUILD_DIR" | awk 'NR==2 {print $4}')" -ge 52428800
+          export WORK_ROOT="$CM_BUILD_DIR/.codemagic-build"
+          test ! -e "$WORK_ROOT"
+          mkdir -p "$WORK_ROOT"
+          cd "$WORK_ROOT"
+          export RUNNER_TEMP="$WORK_ROOT/temp"
+          mkdir -p "$RUNNER_TEMP"
+          checkout() {
+            local name="$1" repo="$2" sha="$3"
+            git init -q "$name"
+            git -C "$name" remote add origin "https://github.com/$repo.git"
+            git -C "$name" fetch --depth 1 origin "$sha"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$sha"
+          }
+          checkout device hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
+          checkout UniXNU UniXNU/UniXNU 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          checkout NativeMetal UniXNU/NativeMetal 5a3b1bf4819739b9b94e8989514200bbc378e434
+          checkout uefi-sheng UniXNU/uefi-sheng 5ab39e04dc2a06476681588376efde1631f2bb33
+          git -C device submodule update --init --recursive --depth 1 --jobs 4
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
+          
+          # Reuse preinstalled Homebrew packages and use arm64 bottles for missing ones.
+          missing=()
+          for f in dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang; do
+            if [ -z "$(brew list --versions "$f" 2>/dev/null || true)" ]; then missing+=("$f"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+          # Use the verified official ARM64 ipsw binary; old Homebrew cannot parse its tap cask.
+          mkdir -p "$WORK_ROOT/ipsw-bin"
+          curl --fail --location --silent --show-error --retry 3 "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_arm64.tar.gz" -o "$RUNNER_TEMP/ipsw.tar.gz"
+          echo "bf15ce151174dfeec9ef0b252f7c335996c77a740e59544066a6a24e689de3cf  $RUNNER_TEMP/ipsw.tar.gz" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/ipsw.tar.gz" -C "$WORK_ROOT/ipsw-bin" ipsw
+          chmod 700 "$WORK_ROOT/ipsw-bin/ipsw"
+          export PATH="$WORK_ROOT/ipsw-bin:$PATH"
+          ipsw version
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          LLD_PREFIX="$(brew --prefix lld)"
+          BISON_PREFIX="$(brew --prefix bison)"
+          export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+          TOOLCHAIN_DIR="$WORK_ROOT/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "$LLVM_PREFIX/bin/$name"
+            ln -s "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          test -x "$LLD_PREFIX/bin/lld-link"
+          ln -s "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          export CLANG_BIN="$TOOLCHAIN_DIR/" NATIVE_METAL_DIR="$WORK_ROOT/NativeMetal" UNIXNU_NATIVEMETAL_DIR="$WORK_ROOT/NativeMetal"
+          RUST_CHANNEL="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p=Path('NativeMetal/rust-toolchain.toml')
+          print(tomllib.loads(p.read_text()).get('toolchain', {}).get('channel', 'stable') if p.exists() else 'stable')
+          PY
+          )"
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          # Homebrew rustup may not install cargo/rustc proxies into ~/.cargo/bin.
+          # Use rustup proxies (not direct toolchain binaries) so +toolchain works.
+          RUSTUP_PREFIX="$(brew --prefix rustup)"
+          mkdir -p "$WORK_ROOT/rustup-proxies"
+          for name in cargo rustc rustdoc rustup; do
+            test -x "$RUSTUP_PREFIX/bin/$name"
+            ln -s "$RUSTUP_PREFIX/bin/$name" "$WORK_ROOT/rustup-proxies/$name"
+          done
+          export PATH="$WORK_ROOT/rustup-proxies:$PATH"
+          export UNIXNU_RUST_TOOLCHAIN="$RUST_CHANNEL"
+          command -v cargo
+          command -v rustc
+          cargo "+$RUST_CHANNEL" --version | grep '^cargo '
+          rustc "+$RUST_CHANNEL" --version | grep '^rustc '
+          rustup component list --installed --toolchain "$RUST_CHANNEL" | grep '^rust-src'
+          export DEFCONFIG=sheng_macos_defconfig UNIXNU_ROOT="$WORK_ROOT/UniXNU"
+          export OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          python3 -m venv "$WORK_ROOT/env"
+          export PATH="$WORK_ROOT/env/bin:$PATH"
+          python3 -m pip install --quiet --only-binary=:all: cryptography==46.0.5
+          mkdir -p "$RUNNER_TEMP/age-bin" "$CM_BUILD_DIR/encrypted"
+          curl --fail --location --silent --show-error https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o "$RUNNER_TEMP/age-bin/age.tar.gz"
+          echo "4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876  $RUNNER_TEMP/age-bin/age.tar.gz" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/age-bin/age.tar.gz" -C "$RUNNER_TEMP/age-bin"
+          AGE="$(find "$RUNNER_TEMP/age-bin" -name age -type f -perm -100 | head -1)"
+          test -x "$AGE"
+          touch DISPOSABLE-AKS-BUILD
+          printf '%s' "$SHENG_INPUT_B64" | python3 -c 'import base64,sys; b=base64.b64decode(sys.stdin.buffer.read(),validate=True); sys.exit(1) if len(b)!=2043 else open("stage1.bin","xb").write(b)'
+          unset SHENG_INPUT_B64
+          if ! python3 "$CM_BUILD_DIR/aks-stage1/kernel_only.py" "$WORK_ROOT" "$WORK_ROOT/stage1.bin" > "$RUNNER_TEMP/local-build.txt" 2>&1; then
+            echo "Kernel gate failed. No installation metadata or logs published."
+            exit 1
+          fi
+          tar -cf - -C delivery kernel.macho kernel.review.json | "$AGE" -R device/scripts/win11-artifact-recipient.txt > "$RUNNER_TEMP/aks.tar.age"
+          mv "$RUNNER_TEMP/aks.tar.age" "$CM_BUILD_DIR/encrypted/aks.tar.age"
+          cd "$CM_BUILD_DIR/encrypted"
+          shasum -a 256 aks.tar.age > SHA256SUMS
+    artifacts:
+      - encrypted/aks.tar.age
+      - encrypted/SHA256SUMS
