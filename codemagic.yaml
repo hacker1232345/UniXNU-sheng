@@ -79,17 +79,18 @@ workflows:
           rustup default "$RUST_CHANNEL"
           # Homebrew rustup may not install cargo/rustc proxies into ~/.cargo/bin.
           # Use rustup proxies (not direct toolchain binaries) so +toolchain works.
-          RUSTUP_EXE="$(command -v rustup)"
+          RUSTUP_PREFIX="$(brew --prefix rustup)"
           mkdir -p "$WORK_ROOT/rustup-proxies"
           for name in cargo rustc rustdoc rustup; do
-            ln -s "$RUSTUP_EXE" "$WORK_ROOT/rustup-proxies/$name"
+            test -x "$RUSTUP_PREFIX/bin/$name"
+            ln -s "$RUSTUP_PREFIX/bin/$name" "$WORK_ROOT/rustup-proxies/$name"
           done
           export PATH="$WORK_ROOT/rustup-proxies:$PATH"
           export UNIXNU_RUST_TOOLCHAIN="$RUST_CHANNEL"
           command -v cargo
           command -v rustc
-          cargo "+$RUST_CHANNEL" --version
-          rustc "+$RUST_CHANNEL" --version
+          cargo "+$RUST_CHANNEL" --version | grep '^cargo '
+          rustc "+$RUST_CHANNEL" --version | grep '^rustc '
           rustup component list --installed --toolchain "$RUST_CHANNEL" | grep '^rust-src'
           export DEFCONFIG=sheng_macos_defconfig UNIXNU_ROOT="$WORK_ROOT/UniXNU"
           # Fresh per-build settings; no personal credential goes into the repository or logs.
