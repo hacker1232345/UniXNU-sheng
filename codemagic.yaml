@@ -45,6 +45,10 @@ workflows:
           checkout uefi-sheng UniXNU/uefi-sheng 5ab39e04dc2a06476681588376efde1631f2bb33
           git -C device submodule update --init --recursive --depth 1 --jobs 4
           git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
+
+          # The kernel-only entry point does not provision this board firmware.
+          python3 device/scripts/extract-files.py --section Keyboard
+          python3 device/scripts/extract-files.py --section Keyboard --check
           
           # Reuse preinstalled Homebrew packages and use arm64 bottles for missing ones.
           missing=()
