@@ -1,0 +1,158 @@
+workflows:
+  sheng-macos-win11:
+    name: sheng macOS 8GB - isolated win11
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "26.6"
+    scripts:
+      - name: Build and validate isolated images
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          export HOMEBREW_NO_AUTO_UPDATE=1 UNIXNU_IPSW_JOBS=16
+          test "$(uname -m)" = arm64
+          sudo -n true
+          export DEVELOPER_DIR=/Applications/Xcode-26.6.app/Contents/Developer
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 -c 'import sys; assert sys.version_info >= (3, 11)'
+          test "$(df -Pk "$CM_BUILD_DIR" | awk 'NR==2 {print $4}')" -ge 52428800
+          export WORK_ROOT="$CM_BUILD_DIR/.codemagic-build"
+          test ! -e "$WORK_ROOT"
+          mkdir -p "$WORK_ROOT"
+          cd "$WORK_ROOT"
+          export RUNNER_TEMP="$WORK_ROOT/temp"
+          mkdir -p "$RUNNER_TEMP"
+          checkout() {
+            local name="$1" repo="$2" sha="$3"
+            git init -q "$name"
+            git -C "$name" remote add origin "https://github.com/$repo.git"
+            git -C "$name" fetch --depth 1 origin "$sha"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$sha"
+          }
+          checkout device hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
+          checkout UniXNU UniXNU/UniXNU 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          checkout NativeMetal UniXNU/NativeMetal 5a3b1bf4819739b9b94e8989514200bbc378e434
+          checkout uefi-sheng UniXNU/uefi-sheng 5ab39e04dc2a06476681588376efde1631f2bb33
+          git -C device submodule update --init --recursive --depth 1 --jobs 4
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
+          
+          # Reuse preinstalled Homebrew packages and use arm64 bottles for missing ones.
+          missing=()
+          for f in dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang; do
+            if [ -z "$(brew list --versions "$f" 2>/dev/null || true)" ]; then missing+=("$f"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          LLD_PREFIX="$(brew --prefix lld)"
+          BISON_PREFIX="$(brew --prefix bison)"
+          export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+          TOOLCHAIN_DIR="$WORK_ROOT/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "$LLVM_PREFIX/bin/$name"
+            ln -s "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          test -x "$LLD_PREFIX/bin/lld-link"
+          ln -s "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          export CLANG_BIN="$TOOLCHAIN_DIR/" NATIVE_METAL_DIR="$WORK_ROOT/NativeMetal" UNIXNU_NATIVEMETAL_DIR="$WORK_ROOT/NativeMetal"
+          RUST_CHANNEL="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p=Path('NativeMetal/rust-toolchain.toml')
+          print(tomllib.loads(p.read_text()).get('toolchain', {}).get('channel', 'stable') if p.exists() else 'stable')
+          PY
+          )"
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          export DEFCONFIG=sheng_macos_defconfig UNIXNU_ROOT="$WORK_ROOT/UniXNU"
+          # Fresh per-build settings; no personal credential goes into the repository or logs.
+          UNIXNU_LAB_PASSWORD="$(openssl rand -hex 18)"
+          UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
+          export UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
+          
+          python3 device/scripts/target-win11.py
+          openssl_prefix="$(brew --prefix openssl@3)"
+          clang++ -std=c++17 -I"$openssl_prefix/include" device/drivers/ShengUfs/tests/RootLayout.cpp -L"$openssl_prefix/lib" -lcrypto -o "$RUNNER_TEMP/root-layout-test"
+          "$RUNNER_TEMP/root-layout-test"
+          cd "$WORK_ROOT/UniXNU"
+          test -n "$UNIXNU_LAB_PASSWORD"
+          test -n "$UNIXNU_UNIQUE_CHIP_ID"
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          grep -q 'wanted\[\] = "win11"' ../device/drivers/ShengUfs/RootLayout.h
+          python3 ../device/scripts/prepare-macos-install.py
+          cd "$WORK_ROOT/device"
+          grep -q 'wanted\[\] = "win11"' drivers/ShengUfs/RootLayout.h
+          scripts/package.sh --os macos-27 --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
+          cd "$WORK_ROOT/UniXNU"
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+          cd "$WORK_ROOT"
+          export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          set -euo pipefail
+          grep -q 'wanted\[\] = "win11"' device/drivers/ShengUfs/RootLayout.h
+          python3 - "$WORK_DIR" <<'PY'
+          import hashlib, json, pathlib, struct, sys
+          p=pathlib.Path(sys.argv[1])
+          report=p/'userdata/userdata-root.json'
+          d=json.loads(report.read_text())
+          target=68720496640
+          root=p/'userdata/userdata-root.img'
+          boot=p/'boot/boot-8gb.img'
+          assert d['userdata_bytes']==target
+          assert root.stat().st_size==d['image_bytes']
+          assert d['image_bytes']+44*2**30+2**30+4*2**20<=target, 'Data and root overlap'
+          with root.open('rb') as f: h=f.read(4096)
+          assert h[:8]==b'SHNGROOT' and hashlib.sha256(h[:4064]).digest()==h[4064:]
+          assert root.stat().st_size>0 and boot.stat().st_size<=201326592
+          with boot.open('rb') as f: assert f.read(8)==b'ANDROID!'
+          assert hashlib.file_digest(root.open('rb'),'sha256').hexdigest()==d['image_sha256']
+          d['target_partition']='win11'
+          d['first_lba']=13892352
+          d['last_lba']=30669816
+          d['flash_command']='fastboot flash win11 userdata-root.img'
+          d['data_gib']=44
+          d['hardware_tested']=False
+          report.write_text(json.dumps(d,indent=2)+'\n')
+          PY
+          mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
+          cp "$WORK_DIR/boot/boot-8gb.img" "$WORK_DIR/package.manifest.json" "$WORK_DIR/runtime/data.dbr" "$WORK_DIR/userdata/userdata-root.json" artifacts/
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+          # Store new per-build account values only inside the encrypted output.
+          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > artifacts/macos-local-account.txt
+          printf '%s\n' "$UNIXNU_UNIQUE_CHIP_ID" > artifacts/platform-seed.txt
+          (cd artifacts && shasum -a 256 boot-8gb.img package.manifest.json data.dbr userdata-root.json userdata-root.img.zst macos-local-account.txt platform-seed.txt > SHA256SUMS)
+          case "$(uname -m)" in
+            arm64) platform=arm64; digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 ;;
+            x86_64) platform=amd64; digest=1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade ;;
+            *) exit 1 ;;
+          esac
+          curl --fail --location --silent --show-error "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-$platform.tar.gz" -o "$RUNNER_TEMP/age-bin/age.tar.gz"
+          echo "$digest  $RUNNER_TEMP/age-bin/age.tar.gz" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/age-bin/age.tar.gz" -C "$RUNNER_TEMP/age-bin"
+          AGE="$(find "$RUNNER_TEMP/age-bin" -name age -type f -perm -100 | head -1)"
+          test -x "$AGE"
+          tar -cf - -C artifacts . | "$AGE" -R device/scripts/win11-artifact-recipient.txt | split -b 900m - encrypted/sheng-macos.tar.age.part-
+          (cd encrypted && shasum -a 256 sheng-macos.tar.age.part-* > SHA256SUMS)
+          test ! -e "$CM_BUILD_DIR/encrypted"
+          mv "$WORK_ROOT/encrypted" "$CM_BUILD_DIR/encrypted"
+          unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
+          echo "Verified encrypted image artifacts ready"
+    artifacts:
+      - encrypted/sheng-macos.tar.age.part-*
+      - encrypted/SHA256SUMS
