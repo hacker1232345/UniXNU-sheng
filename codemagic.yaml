@@ -1,12 +1,14 @@
 workflows:
-  sheng-macos-win11:
-    name: sheng macOS 8GB - isolated win11
+  sheng-macos-win11-preserved-metadata-upgrade:
+    name: sheng macOS 8GB - preserved UUID/anchor (NOT FLASHABLE)
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
       xcode: "26.6"
+      groups:
+        - sheng-preserved-root
     scripts:
-      - name: Build and validate isolated images
+      - name: Build disposable boot and payload only
         script: |
           #!/bin/bash
           set -euo pipefail
@@ -26,6 +28,25 @@ workflows:
           cd "$WORK_ROOT"
           export RUNNER_TEMP="$WORK_ROOT/temp"
           mkdir -p "$RUNNER_TEMP"
+          # The following five masked variables are intentionally not supplied here.
+          # Allow only after the user's explicit consent. No raw Data/seed/ADT/password/private key.
+          python3 - <<'PY'
+          import os, base64, hashlib, uuid, struct, json, pathlib
+          vals=['PRESERVED_DATA_UUID','PRESERVED_ROOT_ANCHOR_B64','PRESERVED_OS_HEADER_B64','PRESERVED_SYSTEMOS_HEADER_B64','PRESERVED_APP_HEADER_B64']
+          assert all(os.environ.get(k) for k in vals), 'Missing separately authorized masked variables'
+          assert uuid.UUID(os.environ[vals[0]]).int!=0
+          anchor=base64.b64decode(os.environ[vals[1]],validate=True)
+          assert len(anchor)==395 and anchor[:8]==b'VROOTKEY'
+          for k in vals[2:]:
+              h=base64.b64decode(os.environ[k],validate=True)
+              assert len(h)==544 and h[120:152]==hashlib.sha256(anchor).digest()
+          meta=pathlib.Path(os.environ['RUNNER_TEMP'])/'preserved-metadata.json'
+          with meta.open('x') as f:
+              json.dump({k:os.environ[k] for k in vals},f)
+          assert meta.stat().st_mode&0o077==0
+          PY
+          unset PRESERVED_DATA_UUID PRESERVED_ROOT_ANCHOR_B64 PRESERVED_OS_HEADER_B64 PRESERVED_SYSTEMOS_HEADER_B64 PRESERVED_APP_HEADER_B64
+          trap 'rm -f -- "$RUNNER_TEMP/preserved-metadata.json"' EXIT
           checkout() {
             local name="$1" repo="$2" sha="$3"
             git init -q "$name"
@@ -34,10 +55,11 @@ workflows:
             git -C "$name" checkout --detach FETCH_HEAD
             test "$(git -C "$name" rev-parse HEAD)" = "$sha"
           }
-          checkout device hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
-          checkout UniXNU UniXNU/UniXNU 6a8a3639b16b2bae452034e3701b03d8d9a4b111
-          checkout NativeMetal UniXNU/NativeMetal 5a3b1bf4819739b9b94e8989514200bbc378e434
-          checkout uefi-sheng UniXNU/uefi-sheng 5ab39e04dc2a06476681588376efde1631f2bb33
+          checkout device UniXNU/UniXNU-sheng 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+          checkout old-build-tools hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
+          checkout UniXNU UniXNU/UniXNU 4a9aab78c1f42c1819ad8e994da7743e4ad1e14a
+          checkout NativeMetal UniXNU/NativeMetal 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          checkout uefi-sheng UniXNU/uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58
           git -C device submodule update --init --recursive --depth 1 --jobs 4
           git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
           
@@ -98,6 +120,26 @@ workflows:
           UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
           export UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
           
+          # Reuse only public, pinned build tooling. No old device assets are inputs.
+          cp old-build-tools/scripts/target-win11.py device/scripts/target-win11.py
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+          p=Path('device/board.toml')
+          t=p.read_text()
+          for before,after in [
+              ('"first_lba" = 3094592','"first_lba" = 13892352'),
+              ('"last_lba" = 64007162','"last_lba" = 30669816'),
+              ('"data_gib" = 210','"data_gib" = 44'),
+              ('"aks-data-identity=1"','"aks-data-identity=2"')]:
+              assert t.count(before)==1,before
+              t=t.replace(before,after)
+          parsed=tomllib.loads(t)
+          expected=parsed['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
+          assert 'aks-data-identity=2' in expected and 'fingerprint=1' in expected
+          assert 'aks-data-identity=1' not in expected and not any(x.startswith('data-reset=') for x in expected)
+          p.write_text(t)
+          PY
           python3 device/scripts/target-win11.py
           openssl_prefix="$(brew --prefix openssl@3)"
           clang++ -std=c++17 -I"$openssl_prefix/include" device/drivers/ShengUfs/tests/RootLayout.cpp -L"$openssl_prefix/lib" -lcrypto -o "$RUNNER_TEMP/root-layout-test"
@@ -108,58 +150,115 @@ workflows:
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           grep -q 'wanted\[\] = "win11"' ../device/drivers/ShengUfs/RootLayout.h
-          python3 ../device/scripts/prepare-macos-install.py
+          # Generate disposable Data fixture with the original volume UUID, then independently verify original
+          # signed headers against the public IPSW donor using the actual C verifier and recomputed hash tables.
+          python3 - <<'PY'
+          import os,sys,pathlib,subprocess,json,uuid,base64,hashlib,struct,shutil
+          metadata_path=pathlib.Path(os.environ['RUNNER_TEMP'])/'preserved-metadata.json'
+          assert metadata_path.stat().st_mode&0o077==0
+          meta=json.loads(metadata_path.read_text())
+          metadata_path.unlink()
+          ROOT=pathlib.Path.cwd()
+          DEVICE=ROOT.parent/'device'
+          sys.path.insert(0,str(ROOT/'scripts'))
+          from unixnu.cli import parser,prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import image_size,disk_blocks
+          subprocess.run([sys.executable,str(DEVICE/'scripts/extract-files.py'),'--device',str(DEVICE)],check=True)
+          subprocess.run([sys.executable,str(DEVICE/'drivers/Ath12kWifi/tools/fetch-sources.py')],check=True)
+          ctx=Context(parser().parse_args(['build','kernel','-D',str(DEVICE),'--os','macos-27']))
+          prepare(ctx,['kernel'])
+          runtime=ctx.work/'runtime';runtime.mkdir(parents=True,exist_ok=True)
+          source=Ipsw(ctx);seed=runtime/'data.dbr'
+          assert not seed.exists()
+          identity=str(uuid.UUID(meta['PRESERVED_DATA_UUID'])).upper()
+          # UUID is metadata only; synthetic account/password is newly generated on this runner.
+          subprocess.run(['sudo',sys.executable,str(ROOT/'scripts/make-macos-data-seed.py'),
+                          str(source.disk_image('OS')),str(seed),'--gib','44','--skip-setup',
+                          '--user-stdin','--auto-login','--volume-uuid',identity],
+                         input=json.dumps({'name':'unixnu','password':os.environ['UNIXNU_LAB_PASSWORD']}).encode(),
+                         check=True,stdout=subprocess.DEVNULL)
+          subprocess.run(['sudo','chown',str(os.getuid()),str(seed)],check=True)
+          from unixnu.runtime import seed_uuid
+          assert seed_uuid(ROOT,seed)==identity
+          kit=ROOT/'kits/VerifiedRoot';host=ROOT/'build/verified-root-host'
+          openssl=subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip()
+          subprocess.run([sys.executable,str(kit/'tests/check.py'),'--output',str(host),
+                          '--openssl-prefix',openssl],check=True,stdout=subprocess.DEVNULL)
+          anchor=base64.b64decode(meta['PRESERVED_ROOT_ANCHOR_B64'],validate=True)
+          assert len(anchor)==395 and anchor[:8]==b'VROOTKEY'
+          for window in ctx.board['userdata']['windows']:
+              name=window['name'];assert name in ('OS','SystemOS','App')
+              policy=ROOT/'build'/('verified-root-'+name)
+              assert not policy.exists()
+              policy.mkdir(parents=True)
+              header=base64.b64decode(meta['PRESERVED_'+name.upper()+'_HEADER_B64'],validate=True)
+              magic,ver,hs,bs,res,imbytes,nblocks,vol,imgsha,tablesha,keysha,gen=struct.unpack('<8s4I2Q16s32s32s32sQ',header[:160])
+              assert (magic,ver,hs,bs,res)==(b'VROOT01\0',1,160,4096,0)
+              assert len(header)==544 and keysha==hashlib.sha256(anchor).digest()
+              assert gen>0 and imbytes>0 and nblocks==(imbytes+4095)//4096
+              assert uuid.UUID(ctx.board['root'][name.lower()+'_volume_uuid']).bytes==vol
+              assert imgsha.hex()==ctx.board['root'][name.lower()+'_image_sha256']
+              raw=runtime/(name+'.raw');image=source.disk_image(window['component'])
+              assert image_size(image)==imbytes
+              try:
+                  with raw.open('xb') as f:
+                      for block in disk_blocks(image,imbytes):f.write(block)
+                  assert raw.stat().st_size==imbytes
+                  dh=hashlib.sha256();th=hashlib.sha256()
+                  with raw.open('rb') as f,(policy/'hashes.bin').open('xb') as t:
+                      for i in range(nblocks):
+                          b=f.read(min(4096,imbytes-i*4096))
+                          assert len(b)==min(4096,imbytes-i*4096)
+                          h=hashlib.sha256(b).digest();dh.update(b);th.update(h);t.write(h)
+                      assert not f.read(1)
+                  assert dh.digest()==imgsha and th.digest()==tablesha
+                  (policy/'trusted-key.bin').write_bytes(anchor)
+                  (policy/'manifest.header.bin').write_bytes(header)
+                  with (policy/'manifest.bin').open('xb') as f,(policy/'hashes.bin').open('rb') as t:
+                      f.write(header);shutil.copyfileobj(t,f)
+                  subprocess.run([sys.executable,str(kit/'tools/verify_image.py'),
+                                  '--library',str(host/'verified-root.dylib'),
+                                  '--manifest',str(policy/'manifest.bin'),'--trusted-key',str(policy/'trusted-key.bin'),
+                                  '--image',str(raw),'--volume-uuid',str(uuid.UUID(bytes=vol)),
+                                  '--minimum-generation',str(gen),'--output',str(policy/'verification.json')],check=True)
+                  dst=ctx.work/'policies'/name;dst.mkdir(parents=True,exist_ok=True)
+                  for fn in ('manifest.header.bin','trusted-key.bin','verification.json'):
+                      shutil.copyfile(policy/fn,dst/fn)
+              finally:
+                  raw.unlink(missing_ok=True)
+          # Do not echo original UUID or variable values.
+          print('Original public root policies verified on exact donor; disposable Data fixture prepared.')
+          PY
           cd "$WORK_ROOT/device"
           grep -q 'wanted\[\] = "win11"' drivers/ShengUfs/RootLayout.h
           scripts/package.sh --os macos-27 --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
-          cd "$WORK_ROOT/UniXNU"
-          python3 - <<'PY'
-          import subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from unixnu.cli import parser
-          from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
-          PY
           cd "$WORK_ROOT"
           export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
-          set -euo pipefail
-          grep -q 'wanted\[\] = "win11"' device/drivers/ShengUfs/RootLayout.h
-          python3 - "$WORK_DIR" <<'PY'
-          import hashlib, json, pathlib, struct, sys
-          p=pathlib.Path(sys.argv[1])
-          report=p/'userdata/userdata-root.json'
-          d=json.loads(report.read_text())
-          target=68720496640
-          root=p/'userdata/userdata-root.img'
-          boot=p/'boot/boot-8gb.img'
-          assert d['userdata_bytes']==target
-          assert root.stat().st_size==d['image_bytes']
-          assert d['image_bytes']+44*2**30+2**30+4*2**20<=target, 'Data and root overlap'
-          with root.open('rb') as f: h=f.read(4096)
-          assert h[:8]==b'SHNGROOT' and hashlib.sha256(h[:4064]).digest()==h[4064:]
-          assert root.stat().st_size>0 and boot.stat().st_size<=201326592
-          with boot.open('rb') as f: assert f.read(8)==b'ANDROID!'
-          assert hashlib.file_digest(root.open('rb'),'sha256').hexdigest()==d['image_sha256']
-          d['target_partition']='win11'
-          d['first_lba']=13892352
-          d['last_lba']=30669816
-          d['flash_command']='fastboot flash win11 userdata-root.img'
-          d['data_gib']=44
-          d['hardware_tested']=False
-          report.write_text(json.dumps(d,indent=2)+'\n')
-          PY
           mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
-          cp "$WORK_DIR/boot/boot-8gb.img" "$WORK_DIR/package.manifest.json" "$WORK_DIR/runtime/data.dbr" "$WORK_DIR/userdata/userdata-root.json" artifacts/
-          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
-          # Store new per-build account values only inside the encrypted output.
-          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > artifacts/macos-local-account.txt
-          printf '%s\n' "$UNIXNU_UNIQUE_CHIP_ID" > artifacts/platform-seed.txt
-          (cd artifacts && shasum -a 256 boot-8gb.img package.manifest.json data.dbr userdata-root.json userdata-root.img.zst macos-local-account.txt platform-seed.txt > SHA256SUMS)
+          # Gate against the public donor image digests that the original installation expects.
+          # All values are image content hashes, not platform identity.
+          python3 - "$WORK_DIR" <<'PY'
+          import hashlib,json,pathlib,struct,sys,shutil
+          p=pathlib.Path(sys.argv[1]);boot=p/'boot/boot-8gb.img'
+          assert boot.is_file() and 0<boot.stat().st_size<=201326592
+          with boot.open('rb') as f: assert f.read(8)==b'ANDROID!'
+          expected={'OS':'40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70',
+                    'SystemOS':'14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3',
+                    'App':'797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1'}
+          for name,digest in expected.items():
+              r=json.loads((p/'policies'/name/'verification.json').read_text())
+              assert r['image_sha256']==digest and r['real_c_signature_and_block_verification'] is True
+              assert r['original_image_modified'] is False
+          assert not (p/'userdata/userdata-root.img').exists(), 'unexpected root image'
+          dst=pathlib.Path('artifacts')
+          shutil.copyfile(boot,dst/'PRESERVED-METADATA-NOT-FLASHABLE-boot-8gb.img')
+          # Disposable Data contents and synthetic chip ID are embedded; old Data UUID is deliberately preserved. Do not export passwords or private keys.
+          (dst/'INFO.txt').write_text('DISPOSABLE GENERIC BUILD. NOT FLASHABLE. Only separately authorized non-secret UUID and verified public root metadata supplied. Original private platform identity, Data contents or private signing key never supplied. Local rebind and verification required.\n')
+          PY
+          (cd artifacts && shasum -a 256 GENERIC-NOT-FLASHABLE-boot-8gb.img INFO.txt > SHA256SUMS)
+          cp old-build-tools/scripts/win11-artifact-recipient.txt "$RUNNER_TEMP/public-age-recipient.txt"
           case "$(uname -m)" in
             arm64) platform=arm64; digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 ;;
             x86_64) platform=amd64; digest=1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade ;;
@@ -170,12 +269,12 @@ workflows:
           tar -xf "$RUNNER_TEMP/age-bin/age.tar.gz" -C "$RUNNER_TEMP/age-bin"
           AGE="$(find "$RUNNER_TEMP/age-bin" -name age -type f -perm -100 | head -1)"
           test -x "$AGE"
-          tar -cf - -C artifacts . | "$AGE" -R device/scripts/win11-artifact-recipient.txt | split -b 900m - encrypted/sheng-macos.tar.age.part-
-          (cd encrypted && shasum -a 256 sheng-macos.tar.age.part-* > SHA256SUMS)
+          tar -cf - -C artifacts . | "$AGE" -R "$RUNNER_TEMP/public-age-recipient.txt" > encrypted/preserved-metadata-NOT-FLASHABLE.tar.age
+          (cd encrypted && shasum -a 256 generic-NOT-FLASHABLE.tar.age > SHA256SUMS)
           test ! -e "$CM_BUILD_DIR/encrypted"
           mv "$WORK_ROOT/encrypted" "$CM_BUILD_DIR/encrypted"
           unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
-          echo "Verified encrypted image artifacts ready"
+          echo "Disposable generic boot artifact ready for local audit (not flashable)"
     artifacts:
-      - encrypted/sheng-macos.tar.age.part-*
+      - encrypted/generic-NOT-FLASHABLE.tar.age
       - encrypted/SHA256SUMS
