@@ -237,10 +237,12 @@ workflows:
           cd "$WORK_ROOT"
           export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
           mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
+          export BOOT_ARTIFACT="PRESERVED-METADATA-NOT-FLASHABLE-boot-8gb.img"
+          export ENCRYPTED_ARTIFACT="preserved-metadata-NOT-FLASHABLE.tar.age"
           # Gate against the public donor image digests that the original installation expects.
           # All values are image content hashes, not platform identity.
           python3 - "$WORK_DIR" <<'PY'
-          import hashlib,json,pathlib,struct,sys,shutil
+          import hashlib,json,pathlib,struct,sys,shutil,os
           p=pathlib.Path(sys.argv[1]);boot=p/'boot/boot-8gb.img'
           assert boot.is_file() and 0<boot.stat().st_size<=201326592
           with boot.open('rb') as f: assert f.read(8)==b'ANDROID!'
@@ -253,11 +255,30 @@ workflows:
               assert r['original_image_modified'] is False
           assert not (p/'userdata/userdata-root.img').exists(), 'unexpected root image'
           dst=pathlib.Path('artifacts')
-          shutil.copyfile(boot,dst/'PRESERVED-METADATA-NOT-FLASHABLE-boot-8gb.img')
+          shutil.copyfile(boot,dst/os.environ['BOOT_ARTIFACT'])
           # Disposable Data contents and synthetic chip ID are embedded; old Data UUID is deliberately preserved. Do not export passwords or private keys.
-          (dst/'INFO.txt').write_text('DISPOSABLE GENERIC BUILD. NOT FLASHABLE. Only separately authorized non-secret UUID and verified public root metadata supplied. Original private platform identity, Data contents or private signing key never supplied. Local rebind and verification required.\n')
+          (dst/'INFO.txt').write_text('DISPOSABLE PRESERVED-METADATA BUILD. NOT FLASHABLE. Only separately authorized non-secret UUID and verified public root metadata supplied. Original private platform identity, Data contents or private signing key never supplied. Local rebind and verification required.\n')
           PY
-          (cd artifacts && shasum -a 256 GENERIC-NOT-FLASHABLE-boot-8gb.img INFO.txt > SHA256SUMS)
+          # Use the actual packed payload's sealed kernel/report (not the unpatched prelink kernel).
+          test -f "$WORK_DIR/payload/payload.img"
+          mcopy -i "$WORK_DIR/payload/payload.img" '::/EFI/UniXNU/Payloads/kernel.macho.crypto-hmac.json' artifacts/kernel.macho.crypto-hmac.json
+          mcopy -i "$WORK_DIR/payload/payload.img" '::/EFI/UniXNU/Payloads/kernel.macho' "$RUNNER_TEMP/payload-kernel-for-audit.macho"
+          python3 - "$RUNNER_TEMP/payload-kernel-for-audit.macho" artifacts/kernel.macho.crypto-hmac.json <<'PY'
+          import hashlib,hmac,json,pathlib,sys
+          kernel=pathlib.Path(sys.argv[1]).read_bytes()
+          report=json.loads(pathlib.Path(sys.argv[2]).read_text())
+          assert hashlib.sha256(kernel).hexdigest()==report['kernel_sha256'], 'payload kernel report SHA mismatch'
+          offset=int(report['code_file_offset'],16)
+          size=report['code_bytes']
+          integrity=int(report['hmac_file_offset'],16)
+          assert 0<=offset<offset+size<=len(kernel) and 0<=integrity<integrity+32<=len(kernel)
+          assert integrity+32<=offset or integrity>=offset+size
+          assert hmac.digest(b'\0',kernel[offset:offset+size],'sha256')==kernel[integrity:integrity+32]
+          assert kernel[integrity:integrity+32].hex()==report['hmac_sha256']
+          print('Actual payload kernel POST report verified.')
+          PY
+          rm -f -- "$RUNNER_TEMP/payload-kernel-for-audit.macho"
+          (cd artifacts && shasum -a 256 "$BOOT_ARTIFACT" INFO.txt kernel.macho.crypto-hmac.json > SHA256SUMS)
           cp old-build-tools/scripts/win11-artifact-recipient.txt "$RUNNER_TEMP/public-age-recipient.txt"
           case "$(uname -m)" in
             arm64) platform=arm64; digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 ;;
@@ -269,12 +290,12 @@ workflows:
           tar -xf "$RUNNER_TEMP/age-bin/age.tar.gz" -C "$RUNNER_TEMP/age-bin"
           AGE="$(find "$RUNNER_TEMP/age-bin" -name age -type f -perm -100 | head -1)"
           test -x "$AGE"
-          tar -cf - -C artifacts . | "$AGE" -R "$RUNNER_TEMP/public-age-recipient.txt" > encrypted/preserved-metadata-NOT-FLASHABLE.tar.age
-          (cd encrypted && shasum -a 256 generic-NOT-FLASHABLE.tar.age > SHA256SUMS)
+          tar -cf - -C artifacts . | "$AGE" -R "$RUNNER_TEMP/public-age-recipient.txt" > "encrypted/$ENCRYPTED_ARTIFACT"
+          (cd encrypted && shasum -a 256 "$ENCRYPTED_ARTIFACT" > SHA256SUMS)
           test ! -e "$CM_BUILD_DIR/encrypted"
           mv "$WORK_ROOT/encrypted" "$CM_BUILD_DIR/encrypted"
           unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
           echo "Disposable generic boot artifact ready for local audit (not flashable)"
     artifacts:
-      - encrypted/generic-NOT-FLASHABLE.tar.age
+      - encrypted/preserved-metadata-NOT-FLASHABLE.tar.age
       - encrypted/SHA256SUMS
