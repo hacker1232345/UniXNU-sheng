@@ -181,16 +181,17 @@ workflows:
                          check=True,stdout=subprocess.DEVNULL)
           subprocess.run(['sudo','chown',str(os.getuid()),str(seed)],check=True)
           from unixnu.runtime import seed_uuid
-          assert seed_uuid(ROOT,seed)==identity
-          kit=ROOT/'kits/VerifiedRoot';host=ROOT/'build/verified-root-host'
+          assert seed_uuid(ctx.tree,seed)==identity
+          kit=ctx.tree/'kits/VerifiedRoot';host=ctx.tree/'build/verified-root-host'
           openssl=subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip()
           subprocess.run([sys.executable,str(kit/'tests/check.py'),'--output',str(host),
                           '--openssl-prefix',openssl],check=True,stdout=subprocess.DEVNULL)
           anchor=base64.b64decode(meta['PRESERVED_ROOT_ANCHOR_B64'],validate=True)
           assert len(anchor)==395 and anchor[:8]==b'VROOTKEY'
+          expected_root={'anchor_sha256':hashlib.sha256(anchor).hexdigest(),'headers':{}}
           for window in ctx.board['userdata']['windows']:
               name=window['name'];assert name in ('OS','SystemOS','App')
-              policy=ROOT/'build'/('verified-root-'+name)
+              policy=ctx.tree/'build'/('verified-root-'+name)
               assert not policy.exists()
               policy.mkdir(parents=True)
               header=base64.b64decode(meta['PRESERVED_'+name.upper()+'_HEADER_B64'],validate=True)
@@ -223,11 +224,27 @@ workflows:
                                   '--manifest',str(policy/'manifest.bin'),'--trusted-key',str(policy/'trusted-key.bin'),
                                   '--image',str(raw),'--volume-uuid',str(uuid.UUID(bytes=vol)),
                                   '--minimum-generation',str(gen),'--output',str(policy/'verification.json')],check=True)
+                  expected_root['headers'][name]=hashlib.sha256(header).hexdigest()
                   dst=ctx.work/'policies'/name;dst.mkdir(parents=True,exist_ok=True)
                   for fn in ('manifest.header.bin','trusted-key.bin','verification.json'):
                       shutil.copyfile(policy/fn,dst/fn)
               finally:
                   raw.unlink(missing_ok=True)
+          assert set(expected_root['headers'])=={'OS','SystemOS','App'}
+          # Exercise the same core preflight and resolved tree path the kernel archive uses.
+          from unixnu import root_policies
+          root_policies.prepare(ctx)
+          staged=ctx.tree/'build'/('verified-root-'+ctx.board['ipsw']['build'])
+          for name,digest in expected_root['headers'].items():
+              assert hashlib.sha256((staged/name/'trusted-key.bin').read_bytes()).hexdigest()==expected_root['anchor_sha256']
+              assert hashlib.sha256((staged/name/'manifest.header.bin').read_bytes()).hexdigest()==digest
+              record=json.loads((staged/name/'verification.json').read_text())
+              assert record['trusted_key_sha256']==expected_root['anchor_sha256']
+              assert record['real_c_signature_and_block_verification'] is True and record['original_image_modified'] is False
+          print('Resolved tree root-policy preflight verified, before kernel compilation.')
+          gate=pathlib.Path(os.environ['RUNNER_TEMP'])/'expected-root-gate.json'
+          with gate.open('x') as f:json.dump(expected_root,f)
+          assert gate.stat().st_mode&0o077==0
           # Do not echo original UUID or variable values.
           print('Original public root policies verified on exact donor; disposable Data fixture prepared.')
           PY
@@ -277,7 +294,30 @@ workflows:
           assert kernel[integrity:integrity+32].hex()==report['hmac_sha256']
           print('Actual payload kernel POST report verified.')
           PY
-          rm -f -- "$RUNNER_TEMP/payload-kernel-for-audit.macho"
+          mcopy -i "$WORK_DIR/payload/payload.img" '::/EFI/UniXNU/Payloads/kernel.macho.vroot' "$RUNNER_TEMP/payload-policy-for-audit.bin"
+          python3 - "$RUNNER_TEMP/payload-kernel-for-audit.macho" "$RUNNER_TEMP/payload-policy-for-audit.bin" "$RUNNER_TEMP/expected-root-gate.json" <<'PY'
+          import hashlib,json,pathlib,re,struct,sys
+          kernel=pathlib.Path(sys.argv[1]).read_bytes()
+          bundle=pathlib.Path(sys.argv[2]).read_bytes()
+          expected=json.loads(pathlib.Path(sys.argv[3]).read_text())
+          assert set(expected['headers'])=={'OS','SystemOS','App'}
+          anchor_digest=bytes.fromhex(expected['anchor_sha256']);assert len(anchor_digest)==32
+          candidates=[kernel[m.start():m.start()+395] for m in re.finditer(b'VROOTKEY',kernel) if m.start()+395<=len(kernel)]
+          assert len(candidates)==1 and hashlib.sha256(candidates[0]).digest()==anchor_digest, 'final kernel original anchor missing/nonunique'
+          assert len(bundle)==1712
+          magic,version,count,length=struct.unpack_from('<8sQQQ',bundle)
+          assert (magic,version,count,length)==(b'VROOTB01',1,3,len(bundle))
+          last=80
+          for i,name in enumerate(('OS','SystemOS','App')):
+              off,n=struct.unpack_from('<QQ',bundle,32+16*i)
+              assert n==544 and off==last and off+n<=len(bundle)
+              header=bundle[off:off+n];last=off+n
+              assert header[120:152]==anchor_digest, 'final root policy anchor mismatch'
+              assert hashlib.sha256(header).hexdigest()==expected['headers'][name], 'final original signed header mismatch'
+          assert last==len(bundle)
+          print('Final packed kernel and all three original signed root policies verified.')
+          PY
+          rm -f -- "$RUNNER_TEMP/payload-kernel-for-audit.macho" "$RUNNER_TEMP/payload-policy-for-audit.bin" "$RUNNER_TEMP/expected-root-gate.json"
           (cd artifacts && shasum -a 256 "$BOOT_ARTIFACT" INFO.txt kernel.macho.crypto-hmac.json > SHA256SUMS)
           printf '%s\n' 'age1pq1mwskry58kzpzstn4yw0zn8ya5835ac2fdpl3rqtkjvjukza4vuzqewxcjd7x2zlky3yxd9ru0xkyy7ng3k8wsp90rj48mguf0tp2h8kxpjq5c5rxyyxm7dgajvppv3fggzvhz7hpuwmru44alk5sgye8f5yaxvree9z36uaekw9m6qs632uywks3rj9e4qu2n0ktxnu4f745jdkm9wj95xpnkpfu65ke9rvektt2g9d63xr2yxt9ph5usrg88saevyzcd7eh9tcpjmm3vghhx6qpv92wmlrrz8eu5z9pkyexrsmpzxcar34m2ucvzxfxplpu92ryxudxmy9u2tngkmznpql2xwcktv5dea6aqacmpyxsy7dscj3x7w8mkjaa5vq573tey227vgrpj6gd6grdrnfx9k3ftszapf5cg2ydjsektfn8c92g4yuxdzlcv9cefpt92ge83tcht8qy58rtctqtuuyh9p7gudr8gxhupft670zlstqsz5zeq7255aasfs3cz9dgmgswy99y3xj5dpcldgtyzf26w4zjr09nvs092mkrjpuqe9apsgr654eqp4ngq0j35uxaspenpzpysasrarln44j9qwhdkunzmzqxm6zqkgvq49rnz4un927cj7rmvynnwd3zscldxutevcajystl8zy34j9xe0av2lg3wehyze4eq3e8hk2j4dy3y6uvgjym27m8vpdgvcrurn52q790kkz8456rte95w8rx9szj2sfclzhfaqezk25gcvq3qhuj92gmq35rh0pz7canzxtxz7e5z55zj57kgjq5nwnru5jzd288vyfemp539wrwfkf5rkkxx5pfdyp0xqa2jhyxm3emhkce80t7g8fa5g02ugt7zznz4q04ret003fg6ynuuamjr62vn0snxhzu5mxwxwm9e4ypfjqq7rs8p2ktsuuqy33w9qc04hekr05ryg3zjxr79g4gda2dkqy2j829j6v5ztrapv3tc56p4vfjwspp9uwn0pcgajlqtw3quy6rhrqeeyjvcapmcvwt9rq5lregfk0gejn05hukg6msxp2g9aymyw5ngngvc2ylg2smg5pja8tqf4t3t5cwjkmclx6e7qjx6atnsjlhjat9sczugmp67gqjxwjr2gkjgmztrrxpp2hzvfxgp0n6mkgu4c3qsmh969rxr3kw2mqvw02cnhqv0z9tke3r8uvfmpjcykkpq62wjynrqfsawmxzk9ph58rfqqdzpg9rryn5aj6hvla3l0czvd29cxn8hjtmmzmzrwy8pgwgrtn2entmgd3em4p7tsz4t62r5sd6t3g9xumja7xwdsn47u4gpav4v9vk9dhsayd5eh58ctle9gey3ynj2ag483425lvs8egxruj9g6vls2v8mkym73ufhvarrgxeezgvdwykhdnjpw3f6hy5pynd8zwjr9cksl9duzcs3akzgnlhxyeaudha72r9yukffcx9tqjzd8wzydvsgvrjvpsfqmvznrklh369ryz4vvjlesec9mkm04zfe2r2l3hv5yv5te64upr5ccafpya6z2uw4fxtnlmcsqnyrqmkqfjw59jd7r9n57u6ylsp47f0f8quysq0hzdffpz3v7zzz603wt4xpr8786aneqfh0tph8x273265t944z3mlkaegrspxh6dg38uycqrym5fh4kq2eurs4c3xg0xerqyzdhzxuvjnp4dvx2wwfggfzp9y4yj7m8ufhx2utqhuyhulhvkfr3q2p6d9zk5m0584pjk7wj4gyhzl0he2zqx928dyhp9k57vyadgf3mmh4z42v2ccdyrzcrypau72tet09unlxezzz8wq936qwhrc4aa9s7m66cswwhjcw27pvp45dfjjyk9mtumq95e5navmynkyfr6tss6u6gsw9rk0ft0xvmfrxq6y9rxj' > "$RUNNER_TEMP/public-age-recipient.txt"
           case "$(uname -m)" in
