@@ -1,4 +1,4 @@
-"""Read-only verification of the packed sheng v1.1.0 runtime. No device I/O."""
+"""Read-only verification of the packed sheng v1.1.1 runtime. No device I/O."""
 from pathlib import Path, PurePosixPath
 import hashlib, json, os, re, struct, subprocess, sys, tomllib, zlib
 
@@ -8,9 +8,9 @@ OVERLAY = 'libexec/biometrickitd'
 GPU = 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
 SERVICES = [GPU, 'bin/unixnu-wpa_supplicant', 'bin/unixnu-power-bridge', 'bootshim/apfs_boot_util']
 PIN = {
-    'device': 'f9d82c2b3be6e389939aa3fb9094ac328827cbf7',
-    'UniXNU': '45d3308c932cc32ee3b604900ed4e347a4ba59d1',
-    'NativeMetal': '19d7e705ad716b3659908a7bc2eb7536de0b65e0',
+    'device': '989cd27e39b52b74dad43d1f2b20541111d936ca',
+    'UniXNU': '8d507acef18c003e276199af3a72edecf27fa881',
+    'NativeMetal': '46e522aa14d1ee44737b507b442fb0204e431352',
     'uefi-sheng': 'f8cd5789f33614fabee0901fbb512b050efbaa58',
     'device/drivers/ShengUfs': 'd9cdb02ce0f9a601224612cbbc791dc71c101801',
     'device/drivers/NativeTouchID': 'efd6177d0dc3057c9be8e8e601cdad8f61c10648',
@@ -19,7 +19,7 @@ PIN = {
     'UniXNU/drivers/AppleKeyStoreState': '25b0619fcd700be9e3d0289c7a6b7404a6f69df5',
     'UniXNU/drivers/GopFramebuffer': '9c23b508716d5aef18e2cbc319fcb7c8c1e00444',
     'UniXNU/drivers/Adreno740': '9bf9160945029173f2c64a688f8caed8d74927c5',
-    'UniXNU/drivers/NativeMetal': '19d7e705ad716b3659908a7bc2eb7536de0b65e0',
+    'UniXNU/drivers/NativeMetal': '46e522aa14d1ee44737b507b442fb0204e431352',
     'UniXNU/drivers/DarwinBoot': 'e27fa7b0708023282b7bc9850e2b913efe96b51c',
 }
 COMMON = 'e595ea04228e89752c1081a75bdcdbc513c473d9'
@@ -36,6 +36,10 @@ def pins(root, layout=None):
         rev = subprocess.check_output(['git','-C',str(at(name)),'rev-parse','HEAD'],text=True).strip()
         check(rev == expected, 'revision '+name)
     d = at('device')
+    board=tomllib.loads((d/'board.toml').read_text())
+    check(board['package']['defconfig'][PROFILE]=='sheng_macos_defconfig','official config')
+    check('native_dpu::kMaxLayers,' in (d/'package/ShengDpu9Backend.cpp').read_text(),'4-layer backend')
+    check((d/'package/display/GopFramebuffer.patch').is_file(),'GOP frontend patch')
     companion = tomllib.loads((d/'configs/companion-pins.toml').read_text())['companion']
     for n,alias in [('UniXNU','unixnu'),('NativeMetal','nativemetal'),('uefi-sheng','uefi')]:
         check(companion[alias]['commit']==PIN[n],'companion '+n)
@@ -146,7 +150,9 @@ def final(root):
     manifest=json.loads((device/'firmware/fingerprint/manifest.json').read_bytes())
     report,files,modules=inspect_runtime(addon,trust,manifest,stage)
     package=json.loads((work/'package.manifest.json').read_bytes())
-    check(package['os_profile']==PROFILE and package['configuration']=='sheng_macos' and package['kernel_command_line']==line,'profile')
+    check(package['os_profile']==PROFILE, 'os profile')
+    check(package['configuration']=='sheng_macos_defconfig', 'defconfig name')
+    check(package['kernel_command_line']==line, 'command line')
     check(package['runtime']['inputs']['gpu_addon']==sha(addon) and package['runtime']['inputs']['trust_cache']==sha(trust),'runtime pair')
     uid=package['runtime']['data_volume_uuid'].upper()
     check(read('kernel.macho').count(uid.encode()+b'\0')==1,'Data UUID binding')

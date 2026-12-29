@@ -1,6 +1,6 @@
 workflows:
-  sheng-v13-110-m2:
-    name: V13 sheng 1.1.0 8GB - encrypted upgrade only
+  sheng-v13-111-m2:
+    name: V13 sheng 1.1.1 8GB - encrypted upgrade only
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -64,10 +64,10 @@ workflows:
             git -C "$name" checkout --detach FETCH_HEAD
             test "$(git -C "$name" rev-parse HEAD)" = "$sha"
           }
-          checkout device UniXNU/UniXNU-sheng f9d82c2b3be6e389939aa3fb9094ac328827cbf7
+          checkout device UniXNU/UniXNU-sheng 989cd27e39b52b74dad43d1f2b20541111d936ca
           checkout old-build-tools hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
-          checkout UniXNU UniXNU/UniXNU 45d3308c932cc32ee3b604900ed4e347a4ba59d1
-          checkout NativeMetal UniXNU/NativeMetal 19d7e705ad716b3659908a7bc2eb7536de0b65e0
+          checkout UniXNU UniXNU/UniXNU 8d507acef18c003e276199af3a72edecf27fa881
+          checkout NativeMetal UniXNU/NativeMetal 46e522aa14d1ee44737b507b442fb0204e431352
           checkout uefi-sheng UniXNU/uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58
           git -C device submodule update --init --recursive --depth 1 --jobs 4 || git -C device submodule update --init --recursive --depth 1 --jobs 4
           git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4 || git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
@@ -125,7 +125,7 @@ workflows:
           cargo "+$RUST_CHANNEL" --version | grep '^cargo '
           rustc "+$RUST_CHANNEL" --version | grep '^rustc '
           rustup component list --installed --toolchain "$RUST_CHANNEL" | grep '^rust-src'
-          for tool in clang clang++ codesign xcrun cmake ninja mformat mcopy dtc fdtget fdtput ipsw aea compression_tool unifdef zstd; do
+          for tool in patch clang clang++ codesign xcrun cmake ninja mformat mcopy dtc fdtget fdtput ipsw aea compression_tool unifdef zstd; do
             command -v "$tool" >/dev/null
           done
           export DEFCONFIG=sheng_macos_defconfig UNIXNU_ROOT="$WORK_ROOT/UniXNU"
@@ -185,6 +185,9 @@ workflows:
           subprocess.run([sys.executable,str(DEVICE/'scripts/extract-files.py'),'--device',str(DEVICE)],check=True)
           subprocess.run([sys.executable,str(DEVICE/'drivers/Ath12kWifi/tools/fetch-sources.py')],check=True)
           ctx=Context(parser().parse_args(['build','kernel','-D',str(DEVICE),'--os','macos-27']))
+          assert ctx.config_name=='sheng_macos_defconfig'
+          assert ctx.work.name==ctx.config_name.removesuffix('_defconfig')
+          assert ctx.work.parent.name=='macos-27.3-26C5035r'
           assert ctx.board['payload']['runtime']['data_gib']==44
           assert ctx.board['payload']['runtime']['fingerprint'] is True
           assert ctx.board['payload']['runtime']['target']=='macos27'
@@ -312,7 +315,7 @@ workflows:
           export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
           mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
           export BOOT_ARTIFACT="V13-UNBOUND-NOT-FLASHABLE-boot-8gb.img"
-          export ENCRYPTED_ARTIFACT="V13-1.1.0-NOT-FLASHABLE.tar.age"
+          export ENCRYPTED_ARTIFACT="V13-1.1.1-NOT-FLASHABLE.tar.age"
           # Gate against the public donor image digests that the original installation expects.
           # All values are image content hashes, not platform identity.
           python3 - "$WORK_DIR" <<'PY'
@@ -402,5 +405,5 @@ workflows:
           unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
           echo "V13 encrypted artifact ready for local audit (not flashable)"
     artifacts:
-      - encrypted/V13-1.1.0-NOT-FLASHABLE.tar.age
+      - encrypted/V13-1.1.1-NOT-FLASHABLE.tar.age
       - encrypted/SHA256SUMS
