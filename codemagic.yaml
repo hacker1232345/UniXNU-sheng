@@ -1,6 +1,6 @@
 workflows:
-  sheng-macos-win11-preserved-metadata-upgrade:
-    name: sheng macOS 8GB - preserved UUID/anchor (NOT FLASHABLE)
+  sheng-v13-110-m2:
+    name: V13 sheng 1.1.0 8GB - encrypted upgrade only
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -8,17 +8,26 @@ workflows:
       groups:
         - sheng-preserved-root
     scripts:
-      - name: Build disposable boot and payload only
+      - name: Build V13 with verified original policies and native Touch ID
         script: |
           #!/bin/bash
           set -euo pipefail
           umask 077
+          unset PYTHONOPTIMIZE
+          export PYTHONDONTWRITEBYTECODE=1 COPYFILE_DISABLE=1
+          export CHECK_V13="$CM_BUILD_DIR/ci-v13/verify.py"
+          test -s "$CHECK_V13"
+          python3 -c 'import sys; assert __debug__ and sys.version_info >= (3,11)'
           export HOMEBREW_NO_AUTO_UPDATE=1 UNIXNU_IPSW_JOBS=16
           test "$(uname -m)" = arm64
           sudo -n true
           export DEVELOPER_DIR=/Applications/Xcode-26.6.app/Contents/Developer
+          if [ ! -d "$DEVELOPER_DIR" ] && [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          fi
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 26\.6([. ]|$)'
           xcrun --sdk iphoneos --show-sdk-version
           python3 -c 'import sys; assert sys.version_info >= (3, 11)'
           test "$(df -Pk "$CM_BUILD_DIR" | awk 'NR==2 {print $4}')" -ge 52428800
@@ -51,18 +60,20 @@ workflows:
             local name="$1" repo="$2" sha="$3"
             git init -q "$name"
             git -C "$name" remote add origin "https://github.com/$repo.git"
-            git -C "$name" fetch --depth 1 origin "$sha"
+            git -C "$name" fetch --depth 1 origin "$sha" || git -C "$name" fetch --depth 1 origin "$sha"
             git -C "$name" checkout --detach FETCH_HEAD
             test "$(git -C "$name" rev-parse HEAD)" = "$sha"
           }
-          checkout device UniXNU/UniXNU-sheng 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+          checkout device UniXNU/UniXNU-sheng f9d82c2b3be6e389939aa3fb9094ac328827cbf7
           checkout old-build-tools hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
-          checkout UniXNU UniXNU/UniXNU 4a9aab78c1f42c1819ad8e994da7743e4ad1e14a
-          checkout NativeMetal UniXNU/NativeMetal 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          checkout UniXNU UniXNU/UniXNU 45d3308c932cc32ee3b604900ed4e347a4ba59d1
+          checkout NativeMetal UniXNU/NativeMetal 19d7e705ad716b3659908a7bc2eb7536de0b65e0
           checkout uefi-sheng UniXNU/uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58
-          git -C device submodule update --init --recursive --depth 1 --jobs 4
-          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
-          
+          git -C device submodule update --init --recursive --depth 1 --jobs 4 || git -C device submodule update --init --recursive --depth 1 --jobs 4
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4 || git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
+
+          python3 "$CHECK_V13" pins
+          echo 'All source pins and component paths verified.'
           # Reuse preinstalled Homebrew packages and use arm64 bottles for missing ones.
           missing=()
           for f in dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang; do
@@ -114,12 +125,15 @@ workflows:
           cargo "+$RUST_CHANNEL" --version | grep '^cargo '
           rustc "+$RUST_CHANNEL" --version | grep '^rustc '
           rustup component list --installed --toolchain "$RUST_CHANNEL" | grep '^rust-src'
+          for tool in clang clang++ codesign xcrun cmake ninja mformat mcopy dtc fdtget fdtput ipsw aea compression_tool unifdef zstd; do
+            command -v "$tool" >/dev/null
+          done
           export DEFCONFIG=sheng_macos_defconfig UNIXNU_ROOT="$WORK_ROOT/UniXNU"
           # Fresh per-build settings; no personal credential goes into the repository or logs.
           UNIXNU_LAB_PASSWORD="$(openssl rand -hex 18)"
           UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
           export UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
-          
+
           # Reuse only public, pinned build tooling. No old device assets are inputs.
           cp old-build-tools/scripts/target-win11.py device/scripts/target-win11.py
           python3 - <<'PY'
@@ -131,13 +145,16 @@ workflows:
               ('"first_lba" = 3094592','"first_lba" = 13892352'),
               ('"last_lba" = 64007162','"last_lba" = 30669816'),
               ('"data_gib" = 210','"data_gib" = 44'),
-              ('"aks-data-identity=1"','"aks-data-identity=2"')]:
+              ('  "payload.skip_setup_tool",','  "payload.install",\n  "payload.skip_setup_tool",')]:
               assert t.count(before)==1,before
               t=t.replace(before,after)
           parsed=tomllib.loads(t)
-          expected=parsed['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
-          assert 'aks-data-identity=2' in expected and 'fingerprint=1' in expected
-          assert 'aks-data-identity=1' not in expected and not any(x.startswith('data-reset=') for x in expected)
+          mac=parsed['os_overrides']['macos-27.3-26C5035r']
+          assert 'payload.install' in mac['remove']
+          expected=mac['payload']['kernel_args']
+          assert {'aks-data-identity=1','aks-keybag=1','fingerprint=1','data-persist=2'}.issubset(expected)
+          assert not any(x.startswith(('data-reset','passcode-reset','aks-data-identity=2')) for x in expected)
+          assert len(' '.join(expected).encode())<1000
           p.write_text(t)
           PY
           python3 device/scripts/target-win11.py
@@ -168,7 +185,19 @@ workflows:
           subprocess.run([sys.executable,str(DEVICE/'scripts/extract-files.py'),'--device',str(DEVICE)],check=True)
           subprocess.run([sys.executable,str(DEVICE/'drivers/Ath12kWifi/tools/fetch-sources.py')],check=True)
           ctx=Context(parser().parse_args(['build','kernel','-D',str(DEVICE),'--os','macos-27']))
+          assert ctx.board['payload']['runtime']['data_gib']==44
+          assert ctx.board['payload']['runtime']['fingerprint'] is True
+          assert ctx.board['payload']['runtime']['target']=='macos27'
+          assert ctx.board['payload']['runtime']['gpu_backend']=='native'
+          assert ctx.board['payload']['size_mib']==256 and not ctx.board['payload'].get('install')
+          u=ctx.board['userdata']
+          assert (u['first_lba'],u['last_lba'],u['lba_bytes'])==(13892352,30669816,4096)
+          assert (u['last_lba']-u['first_lba']+1)*u['lba_bytes']==68720496640
+          assert ctx.work==ROOT/'out/sheng/macos-27.3-26C5035r/sheng_macos'
           prepare(ctx,['kernel'])
+          assert (ctx.tree/'drivers/ShengUfs').resolve()==(DEVICE/'drivers/ShengUfs').resolve()
+          assert (ctx.tree/'.cache/firmware').resolve()==(DEVICE/'.cache/firmware').resolve()
+          assert 'wanted[] = "win11"' in (ctx.tree/'drivers/ShengUfs/RootLayout.h').read_text()
           runtime=ctx.work/'runtime';runtime.mkdir(parents=True,exist_ok=True)
           source=Ipsw(ctx);seed=runtime/'data.dbr'
           assert not seed.exists()
@@ -182,6 +211,8 @@ workflows:
           subprocess.run(['sudo','chown',str(os.getuid()),str(seed)],check=True)
           from unixnu.runtime import seed_uuid
           assert seed_uuid(ctx.tree,seed)==identity
+          with seed.open('rb') as f:
+              assert struct.unpack('<8sIIQ',f.read(24))==(b'DBRDISK1',1,4096,44<<30)
           kit=ctx.tree/'kits/VerifiedRoot';host=ctx.tree/'build/verified-root-host'
           openssl=subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip()
           subprocess.run([sys.executable,str(kit/'tests/check.py'),'--output',str(host),
@@ -250,12 +281,38 @@ workflows:
           PY
           cd "$WORK_ROOT/device"
           grep -q 'wanted\[\] = "win11"' drivers/ShengUfs/RootLayout.h
-          scripts/package.sh --os macos-27 --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
+          # Require verified TAs before the runtime builder can inspect the firmware cache.
+          export UNIXNU_REQUIRE_FINGERPRINT_TA=1
+          export UNIXNU_PAGE_SIZE=16384 SHENG_RAM_GB=8
+          export QCOM_CAMERA_DIR="$WORK_ROOT/device/drivers/QcomCamera"
+          test -s "$QCOM_CAMERA_DIR/kernel/QcomCameraDarwin.cpp"
+          export UNIXNU_DEVICE="$WORK_ROOT/device"
+          python3 scripts/download-sheng-firmware.py --connections 16 || python3 scripts/download-sheng-firmware.py --connections 8
+          python3 scripts/extract-sheng-firmware.py --delete-archive
+          mkdir "$RUNNER_TEMP/ta-check"
+          python3 scripts/stage-fingerprint-firmware.py "$RUNNER_TEMP/ta-check"
+          python3 "$CHECK_V13" staged "$RUNNER_TEMP/ta-check"
+          unset UNIXNU_DEVICE
+          echo 'Stock TA preflight verified. Starting the only package invocation.'
+          # The upstream log can contain an installation identifier. Keep it off the CI console.
+          if ! scripts/package.sh --os macos-27 --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng >"$RUNNER_TEMP/package-private.log" 2>&1; then
+            python3 - "$RUNNER_TEMP/package-private.log" <<'PY'
+          import pathlib,sys,re
+          lines=pathlib.Path(sys.argv[1]).read_text(errors='replace').splitlines()
+          steps=[s for s in lines if re.fullmatch(r'step (?:deps|preflight|patches|build|pack|verify)',s.strip())]
+          print('Packaging failed. Last stage:',steps[-1] if steps else 'see private runner log')
+          for tag in ('error:','Traceback','Permission denied','No space left','timed out','command not found','HTTP Error'):
+              if any(tag in s for s in lines):print('Failure category:',tag)
+          PY
+            exit 1
+          fi
+          rm -f -- "$RUNNER_TEMP/package-private.log"
+          echo 'Package completed. Auditing the actual sealed payload.'
           cd "$WORK_ROOT"
           export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
           mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
-          export BOOT_ARTIFACT="PRESERVED-METADATA-NOT-FLASHABLE-boot-8gb.img"
-          export ENCRYPTED_ARTIFACT="preserved-metadata-NOT-FLASHABLE.tar.age"
+          export BOOT_ARTIFACT="V13-UNBOUND-NOT-FLASHABLE-boot-8gb.img"
+          export ENCRYPTED_ARTIFACT="V13-1.1.0-NOT-FLASHABLE.tar.age"
           # Gate against the public donor image digests that the original installation expects.
           # All values are image content hashes, not platform identity.
           python3 - "$WORK_DIR" <<'PY'
@@ -317,25 +374,33 @@ workflows:
           assert last==len(bundle)
           print('Final packed kernel and all three original signed root policies verified.')
           PY
+          mkdir "$RUNNER_TEMP/actual-v13"
+          cp "$RUNNER_TEMP/payload-kernel-for-audit.macho" "$RUNNER_TEMP/actual-v13/kernel.macho"
+          for component in kernel.macho.gpuaddon kernel.macho.trustcache; do
+            mcopy -i "$WORK_DIR/payload/payload.img" "::/EFI/UniXNU/Payloads/$component" "$RUNNER_TEMP/actual-v13/$component"
+          done
+          mcopy -i "$WORK_DIR/payload/payload.img" '::/EFI/UniXNU/unixnu.toml' "$RUNNER_TEMP/actual-v13/unixnu.toml"
+          python3 "$CHECK_V13" final
           rm -f -- "$RUNNER_TEMP/payload-kernel-for-audit.macho" "$RUNNER_TEMP/payload-policy-for-audit.bin" "$RUNNER_TEMP/expected-root-gate.json"
-          (cd artifacts && shasum -a 256 "$BOOT_ARTIFACT" INFO.txt kernel.macho.crypto-hmac.json > SHA256SUMS)
+          (cd artifacts && shasum -a 256 "$BOOT_ARTIFACT" INFO.txt kernel.macho.crypto-hmac.json V13-audit.json > SHA256SUMS)
           printf '%s\n' 'age1pq1mwskry58kzpzstn4yw0zn8ya5835ac2fdpl3rqtkjvjukza4vuzqewxcjd7x2zlky3yxd9ru0xkyy7ng3k8wsp90rj48mguf0tp2h8kxpjq5c5rxyyxm7dgajvppv3fggzvhz7hpuwmru44alk5sgye8f5yaxvree9z36uaekw9m6qs632uywks3rj9e4qu2n0ktxnu4f745jdkm9wj95xpnkpfu65ke9rvektt2g9d63xr2yxt9ph5usrg88saevyzcd7eh9tcpjmm3vghhx6qpv92wmlrrz8eu5z9pkyexrsmpzxcar34m2ucvzxfxplpu92ryxudxmy9u2tngkmznpql2xwcktv5dea6aqacmpyxsy7dscj3x7w8mkjaa5vq573tey227vgrpj6gd6grdrnfx9k3ftszapf5cg2ydjsektfn8c92g4yuxdzlcv9cefpt92ge83tcht8qy58rtctqtuuyh9p7gudr8gxhupft670zlstqsz5zeq7255aasfs3cz9dgmgswy99y3xj5dpcldgtyzf26w4zjr09nvs092mkrjpuqe9apsgr654eqp4ngq0j35uxaspenpzpysasrarln44j9qwhdkunzmzqxm6zqkgvq49rnz4un927cj7rmvynnwd3zscldxutevcajystl8zy34j9xe0av2lg3wehyze4eq3e8hk2j4dy3y6uvgjym27m8vpdgvcrurn52q790kkz8456rte95w8rx9szj2sfclzhfaqezk25gcvq3qhuj92gmq35rh0pz7canzxtxz7e5z55zj57kgjq5nwnru5jzd288vyfemp539wrwfkf5rkkxx5pfdyp0xqa2jhyxm3emhkce80t7g8fa5g02ugt7zznz4q04ret003fg6ynuuamjr62vn0snxhzu5mxwxwm9e4ypfjqq7rs8p2ktsuuqy33w9qc04hekr05ryg3zjxr79g4gda2dkqy2j829j6v5ztrapv3tc56p4vfjwspp9uwn0pcgajlqtw3quy6rhrqeeyjvcapmcvwt9rq5lregfk0gejn05hukg6msxp2g9aymyw5ngngvc2ylg2smg5pja8tqf4t3t5cwjkmclx6e7qjx6atnsjlhjat9sczugmp67gqjxwjr2gkjgmztrrxpp2hzvfxgp0n6mkgu4c3qsmh969rxr3kw2mqvw02cnhqv0z9tke3r8uvfmpjcykkpq62wjynrqfsawmxzk9ph58rfqqdzpg9rryn5aj6hvla3l0czvd29cxn8hjtmmzmzrwy8pgwgrtn2entmgd3em4p7tsz4t62r5sd6t3g9xumja7xwdsn47u4gpav4v9vk9dhsayd5eh58ctle9gey3ynj2ag483425lvs8egxruj9g6vls2v8mkym73ufhvarrgxeezgvdwykhdnjpw3f6hy5pynd8zwjr9cksl9duzcs3akzgnlhxyeaudha72r9yukffcx9tqjzd8wzydvsgvrjvpsfqmvznrklh369ryz4vvjlesec9mkm04zfe2r2l3hv5yv5te64upr5ccafpya6z2uw4fxtnlmcsqnyrqmkqfjw59jd7r9n57u6ylsp47f0f8quysq0hzdffpz3v7zzz603wt4xpr8786aneqfh0tph8x273265t944z3mlkaegrspxh6dg38uycqrym5fh4kq2eurs4c3xg0xerqyzdhzxuvjnp4dvx2wwfggfzp9y4yj7m8ufhx2utqhuyhulhvkfr3q2p6d9zk5m0584pjk7wj4gyhzl0he2zqx928dyhp9k57vyadgf3mmh4z42v2ccdyrzcrypau72tet09unlxezzz8wq936qwhrc4aa9s7m66cswwhjcw27pvp45dfjjyk9mtumq95e5navmynkyfr6tss6u6gsw9rk0ft0xvmfrxq6y9rxj' > "$RUNNER_TEMP/public-age-recipient.txt"
           case "$(uname -m)" in
             arm64) platform=arm64; digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 ;;
             x86_64) platform=amd64; digest=1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade ;;
             *) exit 1 ;;
           esac
-          curl --fail --location --silent --show-error "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-$platform.tar.gz" -o "$RUNNER_TEMP/age-bin/age.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-$platform.tar.gz" -o "$RUNNER_TEMP/age-bin/age.tar.gz"
           echo "$digest  $RUNNER_TEMP/age-bin/age.tar.gz" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/age-bin/age.tar.gz" -C "$RUNNER_TEMP/age-bin"
           AGE="$(find "$RUNNER_TEMP/age-bin" -name age -type f -perm -100 | head -1)"
           test -x "$AGE"
           tar -cf - -C artifacts . | "$AGE" -R "$RUNNER_TEMP/public-age-recipient.txt" > "encrypted/$ENCRYPTED_ARTIFACT"
           (cd encrypted && shasum -a 256 "$ENCRYPTED_ARTIFACT" > SHA256SUMS)
+          cat encrypted/SHA256SUMS
           test ! -e "$CM_BUILD_DIR/encrypted"
           mv "$WORK_ROOT/encrypted" "$CM_BUILD_DIR/encrypted"
           unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
-          echo "Disposable generic boot artifact ready for local audit (not flashable)"
+          echo "V13 encrypted artifact ready for local audit (not flashable)"
     artifacts:
-      - encrypted/preserved-metadata-NOT-FLASHABLE.tar.age
+      - encrypted/V13-1.1.0-NOT-FLASHABLE.tar.age
       - encrypted/SHA256SUMS
