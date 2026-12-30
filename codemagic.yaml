@@ -1,6 +1,6 @@
 workflows:
-  sheng-v13-111-m2:
-    name: V13 sheng 1.1.1 8GB - encrypted upgrade only
+  sheng-v13-112-m2:
+    name: V13 sheng 1.1.2 8GB - encrypted upgrade only
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -64,10 +64,10 @@ workflows:
             git -C "$name" checkout --detach FETCH_HEAD
             test "$(git -C "$name" rev-parse HEAD)" = "$sha"
           }
-          checkout device UniXNU/UniXNU-sheng 989cd27e39b52b74dad43d1f2b20541111d936ca
+          checkout device UniXNU/UniXNU-sheng d08f67e108e3a123ad42b42c308fbc417da20951
           checkout old-build-tools hacker1232345/UniXNU-sheng 5a4e7ddc60b3ebd6fa7eb2fb978d247751bb35bf
-          checkout UniXNU UniXNU/UniXNU 8d507acef18c003e276199af3a72edecf27fa881
-          checkout NativeMetal UniXNU/NativeMetal 46e522aa14d1ee44737b507b442fb0204e431352
+          checkout UniXNU UniXNU/UniXNU 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          checkout NativeMetal UniXNU/NativeMetal 2ff51c48d99817a3ae586108388e8a3af4cd219b
           checkout uefi-sheng UniXNU/uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58
           git -C device submodule update --init --recursive --depth 1 --jobs 4 || git -C device submodule update --init --recursive --depth 1 --jobs 4
           git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4 || git -C UniXNU submodule update --init --recursive --depth 1 --jobs 4
@@ -315,7 +315,7 @@ workflows:
           export WORK_DIR=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
           mkdir -p artifacts encrypted "$RUNNER_TEMP/age-bin"
           export BOOT_ARTIFACT="V13-UNBOUND-NOT-FLASHABLE-boot-8gb.img"
-          export ENCRYPTED_ARTIFACT="V13-1.1.1-NOT-FLASHABLE.tar.age"
+          export ENCRYPTED_ARTIFACT="V13-1.1.2-NOT-FLASHABLE.tar.age"
           # Gate against the public donor image digests that the original installation expects.
           # All values are image content hashes, not platform identity.
           python3 - "$WORK_DIR" <<'PY'
@@ -405,5 +405,5 @@ workflows:
           unset UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
           echo "V13 encrypted artifact ready for local audit (not flashable)"
     artifacts:
-      - encrypted/V13-1.1.1-NOT-FLASHABLE.tar.age
+      - encrypted/V13-1.1.2-NOT-FLASHABLE.tar.age
       - encrypted/SHA256SUMS

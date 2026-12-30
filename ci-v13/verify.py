@@ -1,4 +1,4 @@
-"""Read-only verification of the packed sheng v1.1.1 runtime. No device I/O."""
+"""Read-only verification of the packed sheng v1.1.2 runtime. No device I/O."""
 from pathlib import Path, PurePosixPath
 import hashlib, json, os, re, struct, subprocess, sys, tomllib, zlib
 
@@ -8,10 +8,11 @@ OVERLAY = 'libexec/biometrickitd'
 GPU = 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
 SERVICES = [GPU, 'bin/unixnu-wpa_supplicant', 'bin/unixnu-power-bridge', 'bootshim/apfs_boot_util']
 PIN = {
-    'device': '989cd27e39b52b74dad43d1f2b20541111d936ca',
-    'UniXNU': '8d507acef18c003e276199af3a72edecf27fa881',
-    'NativeMetal': '46e522aa14d1ee44737b507b442fb0204e431352',
+    'device': 'd08f67e108e3a123ad42b42c308fbc417da20951',
+    'UniXNU': '114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197',
+    'NativeMetal': '2ff51c48d99817a3ae586108388e8a3af4cd219b',
     'uefi-sheng': 'f8cd5789f33614fabee0901fbb512b050efbaa58',
+    'device/drivers/QcomIris': '3944d594347d39c4723e6fb41ac37018483e13e5',
     'device/drivers/ShengUfs': 'd9cdb02ce0f9a601224612cbbc791dc71c101801',
     'device/drivers/NativeTouchID': 'efd6177d0dc3057c9be8e8e601cdad8f61c10648',
     'device/drivers/Ath12kWifi': '247804bdb864f8ac7c7f3f105ed00954ebaae171',
@@ -19,7 +20,7 @@ PIN = {
     'UniXNU/drivers/AppleKeyStoreState': '25b0619fcd700be9e3d0289c7a6b7404a6f69df5',
     'UniXNU/drivers/GopFramebuffer': '9c23b508716d5aef18e2cbc319fcb7c8c1e00444',
     'UniXNU/drivers/Adreno740': '9bf9160945029173f2c64a688f8caed8d74927c5',
-    'UniXNU/drivers/NativeMetal': '46e522aa14d1ee44737b507b442fb0204e431352',
+    'UniXNU/drivers/NativeMetal': '2ff51c48d99817a3ae586108388e8a3af4cd219b',
     'UniXNU/drivers/DarwinBoot': 'e27fa7b0708023282b7bc9850e2b913efe96b51c',
 }
 COMMON = 'e595ea04228e89752c1081a75bdcdbc513c473d9'
